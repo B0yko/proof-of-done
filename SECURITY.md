@@ -37,6 +37,17 @@ disk.
   classifies commands the agent already ran, to decide whether they count as evidence. It does
   not execute, retry, or modify any command.
 
+## Audit files
+
+Reports and exported traces can contain commands, source text and paths. Use distinct regular
+files outside the input tree for `--out` and `--export-traces`. Each replaces its destination
+only after writing that file. This is not a transaction across both files.
+
+`--redact` also obscures the config path, configuration payload, tool-use IDs and subagent
+identifiers. Structural metadata such as timestamps, tool names, argument keys, lengths and
+rule names remains visible. Review the result before sharing it. Validation diagnostics may
+quote invalid values, so treat CI logs as private too.
+
 ## Out of scope
 
 This tool does not sandbox, restrict, or review what the agent itself is allowed to do — it only

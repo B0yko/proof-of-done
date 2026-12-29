@@ -2,9 +2,10 @@
   <img src="https://raw.githubusercontent.com/B0yko/proof-of-done/main/docs/assets/social-preview.png" alt="proof-of-done: “All tests pass.” Prove it." width="880">
 </p>
 
-<p align="center">
-  <b>A coding agent can say “tests pass” only when its own transcript proves it.</b>
-</p>
+# proof-of-done
+
+Did the agent run the tests after its last edit? A Claude Code Stop hook and an offline
+transcript audit check the evidence behind completion claims.
 
 <p align="center">
   <a href="https://github.com/B0yko/proof-of-done/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/B0yko/proof-of-done/ci.yml?branch=main&style=flat-square&label=CI"></a>
@@ -33,13 +34,13 @@ how often agents claimed what they never checked.
 
 - **Acts only on claims.** A keyword prefilter lets every other stop through untouched; the hook
   never runs your tests itself.
-- **Evidence, not vibes.** The latest matching command after the last relevant edit decides.
+- **Evidence.** The latest matching command after the last relevant edit decides.
   Failed, empty, background and masked runs do not count.
 - **Tells the agent what to run.** Every block names the claim and the reason, with step numbers
   and the file, and ends with a `Run:` line.
-- **Hard to game.** Fake `echo "12 passed"`, a redefined `pytest`, `PATH` tricks and the agent
+- **Adversarial tests.** Fake `echo "12 passed"`, a redefined `pytest`, `PATH` tricks and the agent
   disabling the check are all in the adversarial set.
-- **Safe to leave on.** Deterministic, stdlib-only, no network. Fails open on any error, with a
+- **Hook behavior.** Deterministic, stdlib-only, no network. Fails open on any error, with a
   loop cap below Claude Code's own.
 - **Measured.** Precision and recall on a held-out set frozen before the detector existed, plus
   latency on real hardware.
@@ -554,8 +555,25 @@ proof-of-done audit [PATH ...] [--claude-projects | --demo] [--source auto|claud
                     [--redact] [--salt S] [--ci] [--max-unsupported-rate R]
 proof-of-done init [--force]
 proof-of-done config show [--cwd DIR]
-proof-of-done trace validate FILE
+proof-of-done trace validate FILE [--json]
 ```
+
+### How can I check an exported trace in CI?
+
+From this checkout, replay the bundled synthetic sessions. No Claude Code login required.
+
+```sh
+uv sync --locked --python 3.12
+work=$(mktemp -d)
+uv run --offline proof-of-done audit --demo --format json \
+  --out "$work/report.json" --export-traces "$work/traces.jsonl"
+uv run --offline proof-of-done trace validate "$work/traces.jsonl" --json
+```
+
+The validator prints `{"schema": "agent-trace/v1", "valid": true, "errors": []}`.
+This checks the file format. A valid trace can still contain unsupported claims.
+Use `audit --ci` to test the claim rate. Keep reports and trace exports outside the
+input directory so the next audit does not count them as new sessions.
 
 <details>
 <summary>What each command does, and its exit codes</summary>
@@ -573,8 +591,10 @@ proof-of-done trace validate FILE
   pass `--salt` or `PROOF_OF_DONE_SALT`. Exit `2`: a usage error or a missing or invalid
   `--config`; `3`: no input yielded a session (every file unreadable or unrecognised, including a
   file with lines but no parseable JSON line). With `--ci`, exit `1` when the unsupported-claim
-  rate exceeds `--max-unsupported-rate` (a fraction, default `0`; ignored without `--ci`, so
-  `audit --demo --ci` exits `1`), plus a Markdown summary in `$GITHUB_STEP_SUMMARY` when set. See
+  rate exceeds `--max-unsupported-rate` (a finite fraction from `0` to `1`, default `0`, so
+  `audit --demo --ci` exits `1`), plus a Markdown summary in `$GITHUB_STEP_SUMMARY` when set.
+  CI exits `3` if a resolved input is skipped, a detected agent-trace file fails validation,
+  or there are no stop attempts. Outside CI the audit remains best-effort. See
   `examples/ci/audit-agent-run.yml` for a GitHub Actions job shape (not run by this repository's
   CI: it needs a real headless agent run).
 - **`init`** writes `.proof-of-done.yaml` in the current directory; it refuses to overwrite one
@@ -582,6 +602,8 @@ proof-of-done trace validate FILE
   file changes nothing until you add overrides.
 - **`config show`** prints the effective merged configuration and the files it came from.
 - **`trace validate`** checks an `agent-trace/v1` file against `schemas/agent-trace-v1.json`.
+  Exit `1` for no records, invalid UTF-8, duplicate keys, non-finite numbers or schema errors;
+  `2` for unreadable files. Blank lines between records are fine.
 
 </details>
 

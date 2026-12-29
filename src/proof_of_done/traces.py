@@ -34,6 +34,7 @@ Interpretation choices (see the schema's own docstring for the schema-shape ones
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -133,23 +134,50 @@ def validate_trace(obj: Any) -> list[str]:
     return out
 
 
+def decode_line(raw: bytes) -> Any:
+    """Use one unambiguous JSON dialect for validation and offline replay."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    def finite(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite number")
+        return value
+
+    try:
+        return json.loads(
+            raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite
+        )
+    except RecursionError:
+        raise ValueError("excessive nesting") from None
+
+
 def validate_file(path: str) -> list[str]:
     """Validate every line of an agent-trace/v1 JSONL file. Returns one
     ``<path>:<line>: <json-pointer>: <message>`` string per violation (invalid JSON counts as
     one violation for that line); empty when the whole file is valid. Raises ``OSError`` if
     `path` cannot be read (the caller maps that to the usage-error exit code)."""
     errors: list[str] = []
-    with open(path, encoding="utf-8") as fh:
+    seen = False
+    with open(path, "rb") as fh:
         for lineno, raw in enumerate(fh, start=1):
             if not raw.strip():
                 continue
+            seen = True
             try:
-                obj = json.loads(raw)
+                obj = decode_line(raw)
             except ValueError as exc:
                 errors.append(f"{path}:{lineno}: /: invalid JSON: {exc}")
                 continue
             for violation in validate_trace(obj):
                 errors.append(f"{path}:{lineno}: {violation}")
+    if not seen:
+        errors.append(f"{path}:1: /: no traces found")
     return errors
 
 
@@ -315,7 +343,9 @@ def export_session(
         }
     )
 
-    tool_use_ids = {str(s.i): s.tool_use_id for s in session.steps if s.tool_use_id}
+    tool_use_ids = {
+        str(s.i): _r(s.tool_use_id, redact, salt) for s in session.steps if s.tool_use_id
+    }
     step_flags = {str(s.i): _step_flags(s) for s in session.steps if _step_flags(s)}
     turns_out = {
         str(idx): [_serialize_verdict(cr, redact, salt) for cr in results]
@@ -324,13 +354,20 @@ def export_session(
 
     meta_pod: dict[str, Any] = {
         "version": __version__,
-        "config": config.to_json(),
+        "config": redact_mod.redact_value(config.to_json(), salt) if redact else config.to_json(),
         "tool_use_ids": tool_use_ids,
         "step_flags": step_flags,
         "turns": turns_out,
     }
     if subagent_refs:
-        meta_pod["subagents"] = list(subagent_refs)
+        meta_pod["subagents"] = [
+            {
+                "agent_id": _r(ref.get("agent_id"), redact, salt),
+                "agent_type": _r(ref.get("agent_type"), redact, salt),
+                "trace_id": ref["trace_id"],  # already redacted; keep parent/child links intact
+            }
+            for ref in subagent_refs
+        ]
 
     trace: dict[str, Any] = {
         "schema": SCHEMA_NAME,

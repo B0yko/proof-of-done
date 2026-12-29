@@ -10,6 +10,10 @@ cd proof-of-done
 uv sync --python 3.12 --locked
 ```
 
+For changes to the audit format, add a round trip from `audit --demo --export-traces` to
+`trace validate --json`. Test an interrupted write against an existing output and verify
+that malformed records cannot pass validation. Keep evaluation fixtures frozen.
+
 Run the checks CI runs, in order:
 
 ```sh

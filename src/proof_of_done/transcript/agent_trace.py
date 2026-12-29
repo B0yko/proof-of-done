@@ -95,7 +95,7 @@ def looks_like_agent_trace(first_line: str) -> bool:
         return False
     try:
         obj = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return isinstance(obj, dict) and obj.get("schema") == traces.SCHEMA_NAME
 
@@ -308,14 +308,14 @@ def parse_traces(path: str) -> list[Session]:
     level."""
     entries: list[tuple[str | None, Session, list[dict[str, Any]]]] = []
     total_lines = 0
-    with open(path, encoding="utf-8") as fh:
+    with open(path, "rb") as fh:
         for raw in fh:
             line = raw.strip()
             if not line:
                 continue
             total_lines += 1
             try:
-                obj = json.loads(line)
+                obj = traces.decode_line(line)
             except ValueError:
                 continue
             if not isinstance(obj, dict) or obj.get("schema") != traces.SCHEMA_NAME:

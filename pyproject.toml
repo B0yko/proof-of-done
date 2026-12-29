@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
@@ -60,7 +60,10 @@ packages = ["src/proof_of_done"]
 "schemas/agent-trace-v1.json" = "proof_of_done/agent-trace-v1.json"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "schemas", "fixtures", "examples"]
+include = [
+    "src", "tests", "schemas", "fixtures", "examples", "hooks", "bin", "scripts", "eval",
+    "docs", ".claude-plugin", "uv.lock", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md",
+]
 
 [tool.hatch.build]
 include = [

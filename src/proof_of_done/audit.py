@@ -53,6 +53,7 @@ from proof_of_done import traces as traces_mod
 from proof_of_done import turns as turns_mod
 from proof_of_done.config import Config, ConfigError, Layer, load_for_audit
 from proof_of_done.engine import ClaimResult
+from proof_of_done.outputs import StagedFile, check_destinations
 from proof_of_done.probe import OsProbe
 from proof_of_done.transcript.model import Session
 
@@ -129,7 +130,7 @@ def _has_parseable_json_line(path: str) -> bool:
                 saw_line = True
                 try:
                     obj = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(obj, dict):
                     return True
@@ -359,16 +360,10 @@ class _Accumulator:
 # ------------------------------------------------------------------------------------------
 
 
-class TraceWriter:
-    def __init__(self, path: str) -> None:
-        self._fh = open(path, "w", encoding="utf-8")  # noqa: SIM115 (closed explicitly)
-
+class TraceWriter(StagedFile):
     def write(self, trace: dict[str, Any]) -> None:
-        self._fh.write(json.dumps(trace, ensure_ascii=False))
+        self._fh.write(json.dumps(trace, allow_nan=False))
         self._fh.write("\n")
-
-    def close(self) -> None:
-        self._fh.close()
 
 
 # ------------------------------------------------------------------------------------------
@@ -501,6 +496,8 @@ def run_audit(
     source: str = "auto",
     config_path: str | None = None,
     export_traces_path: str | None = None,
+    other_outputs: Sequence[str | None] = (),
+    strict_inputs: bool = False,
     redact: bool = False,
     salt: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -524,12 +521,27 @@ def run_audit(
         config, layers = load_for_audit(config_path)
     except ConfigError as exc:
         raise AuditUsageError(_one_line(str(exc))) from exc
-    config_description = "built-in defaults"
-    if config_path:
-        config_description += f" + {config_path}"
-
     resolved_salt = redact_mod.resolve_salt(salt, env)
     salt_is_random = not salt and not env.get("PROOF_OF_DONE_SALT")
+
+    config_description = "built-in defaults"
+    if config_path:
+        shown = redact_mod.redact_text(config_path, resolved_salt) if redact else config_path
+        config_description += f" + {shown}"
+
+    if export_traces_path or any(other_outputs):
+        from proof_of_done.transcript.claude_code import find_subagent_transcripts
+
+        inputs = list(files)
+        if config_path:
+            inputs.append(config_path)
+        if source in ("auto", "claude-code"):
+            for path in files:
+                inputs.extend(find_subagent_transcripts(path))
+        try:
+            check_destinations(inputs, [export_traces_path, *other_outputs])
+        except ValueError as exc:
+            raise AuditUsageError(str(exc)) from exc
 
     trace_writer = TraceWriter(export_traces_path) if export_traces_path else None
     acc = _Accumulator()
@@ -538,6 +550,7 @@ def run_audit(
     def _shown_path(p: str) -> str:
         return redact_mod.redact_text(p, resolved_salt) if redact else p
 
+    complete = False
     try:
         for path in files:
             if not _has_parseable_json_line(path):
@@ -546,6 +559,15 @@ def run_audit(
                 )
                 continue
             file_source = source if source != "auto" else detect_source(path)
+            if strict_inputs and file_source == "agent-trace":
+                try:
+                    errors = traces_mod.validate_file(path)
+                except OSError as exc:
+                    raise AuditInputError(f"{_shown_path(path)}: unreadable trace") from exc
+                if errors:
+                    raise AuditInputError(
+                        f"{_shown_path(path)}: invalid trace; run trace validate for details"
+                    )
             adapter = ADAPTERS.get(file_source)
             if adapter is None:
                 acc.report.warnings.append(
@@ -554,8 +576,11 @@ def run_audit(
                 continue
             try:
                 sessions = adapter(path)
-            except OSError as exc:
-                acc.report.warnings.append(f"{_shown_path(path)}: could not read ({exc}), skipped")
+            except (OSError, UnicodeError) as exc:
+                detail = type(exc).__name__ if redact else str(exc)
+                acc.report.warnings.append(
+                    f"{_shown_path(path)}: could not read ({detail}), skipped"
+                )
                 continue
             for session in sessions:
                 if session.unrecognized:
@@ -563,7 +588,6 @@ def run_audit(
                         f"{_shown_path(path)}: unrecognized transcript format, skipped"
                     )
                     continue
-                files_processed += 1
                 _walk_session(
                     session,
                     main_session=session,
@@ -574,9 +598,16 @@ def run_audit(
                     salt=resolved_salt,
                     is_main=True,
                 )
+            if any(not s.unrecognized for s in sessions):
+                files_processed += 1
+        if strict_inputs and (
+            files_processed != len(files) or acc.report.warnings or not acc.report.stop_attempts
+        ):
+            raise AuditInputError("CI requires readable inputs and at least one stop attempt")
+        complete = files_processed > 0
     finally:
         if trace_writer is not None:
-            trace_writer.close()
+            trace_writer.close(commit=complete)
 
     report = acc.finalize()
     report.files_processed = files_processed

@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   test:
+    timeout-minutes: 20
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -18,6 +19,8 @@ jobs:
         python: ["3.9", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
 
@@ -37,9 +40,12 @@ jobs:
     # README/docs/eval.md tables and every metric still match it (CI runs
     # `render_results.py --check` and re-runs `run_eval.py` against the latest committed results
     # file).
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
 
@@ -64,3 +70,18 @@ jobs:
         env:
           RESULTS_PATH: ${{ steps.latest_results.outputs.path }}
         run: uv run python eval/run_eval.py --compare "$RESULTS_PATH"
+
+      - name: Check the wheel outside the checkout
+        run: |
+          uv build
+          project="$PWD"
+          cd "$(mktemp -d)"
+          uv venv --python 3.12 clean
+          uv pip install --python clean/bin/python "$project"/dist/*.whl
+          source clean/bin/activate
+          uv pip check
+          proof-of-done --version
+          python -I -c 'from importlib.resources import files; assert files("proof_of_done").joinpath("py.typed").is_file()'
+          proof-of-done audit --demo --format json --out report.json --export-traces traces.jsonl
+          proof-of-done trace validate traces.jsonl --json > validation.json
+          python -I -c 'import json; assert json.load(open("validation.json"))["valid"]; assert json.load(open("report.json"))["sessions"]'

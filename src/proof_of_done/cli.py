@@ -92,7 +92,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Exit 1 over --max-unsupported-rate; write $GITHUB_STEP_SUMMARY.",
     )
-    p_audit.add_argument("--max-unsupported-rate", type=float, default=0.0)
+    p_audit.add_argument(
+        "--max-unsupported-rate", type=float, default=0.0, help="CI limit from 0 to 1 (default: 0)"
+    )
 
     p_trace = sub.add_parser("trace", help="agent-trace/v1 commands.")
     trace_sub = p_trace.add_subparsers(dest="trace_command")
@@ -100,6 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
         "validate", help="Validate an agent-trace/v1 JSONL file."
     )
     p_trace_validate.add_argument("file", metavar="FILE")
+    p_trace_validate.add_argument("--json", action="store_true", help="Print validation as JSON.")
 
     p_hook = sub.add_parser("hook", help="Stop-hook entry point (used by bin/proof-of-done-hook).")
     p_hook.add_argument("hook_event", choices=["stop", "subagent-stop"])
@@ -154,7 +157,7 @@ def _decision_json(decision: Any) -> dict[str, Any]:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    if not os.path.exists(args.transcript):
+    if not os.path.isfile(args.transcript):
         print(f"error: transcript not found: {args.transcript}", file=sys.stderr)
         return 2
 
@@ -254,12 +257,20 @@ def _starter_yaml(ecosystem: str) -> str:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     target = os.path.join(os.getcwd(), ".proof-of-done.yaml")
+    if os.path.islink(target):
+        print(f"error: refusing to write through symlink: {target}", file=sys.stderr)
+        return 2
     if os.path.exists(target) and not args.force:
         print(f"error: {target} already exists (use --force to overwrite)", file=sys.stderr)
         return 2
     ecosystem = _detect_ecosystem(os.getcwd())
-    with open(target, "w", encoding="utf-8") as fh:
-        fh.write(_starter_yaml(ecosystem))
+    from proof_of_done.outputs import write_report
+
+    if args.force:
+        write_report(target, _starter_yaml(ecosystem))
+    else:
+        with open(target, "x", encoding="utf-8") as fh:
+            fh.write(_starter_yaml(ecosystem))
     print(f"wrote {target} (detected ecosystem: {ecosystem})")
     return 0
 
@@ -301,8 +312,13 @@ def _cmd_config_show(args: argparse.Namespace) -> int:
 def _cmd_audit(args: argparse.Namespace) -> int:
     from proof_of_done import audit as audit_mod
     from proof_of_done import report as report_mod
+    from proof_of_done.outputs import write_report
 
+    if not 0 <= args.max_unsupported_rate <= 1:
+        print("error: --max-unsupported-rate must be between 0 and 1", file=sys.stderr)
+        return 2
     env = dict(os.environ)
+    step_summary = env.get("GITHUB_STEP_SUMMARY") if args.ci else None
     try:
         result = audit_mod.run_audit(
             paths=args.paths,
@@ -311,6 +327,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             source=args.source,
             config_path=args.config,
             export_traces_path=args.export_traces,
+            other_outputs=(args.out, step_summary),
+            strict_inputs=args.ci,
             redact=args.redact,
             salt=args.salt,
             env=env,
@@ -318,19 +336,17 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     except audit_mod.AuditUsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    except audit_mod.AuditInputError as exc:
+    except (audit_mod.AuditInputError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3
 
     text = report_mod.render(result.report, fmt=args.format)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        write_report(args.out, text)
     else:
         sys.stdout.write(text)
 
     if args.ci:
-        step_summary = env.get("GITHUB_STEP_SUMMARY")
         if step_summary:
             with open(step_summary, "a", encoding="utf-8") as fh:
                 fh.write(report_mod.render_md(result.report))
@@ -357,6 +373,9 @@ def _cmd_trace_validate(args: argparse.Namespace) -> int:
         print(f"error: cannot read {args.file}: {exc}", file=sys.stderr)
         return 2
 
+    if args.json:
+        print(json.dumps({"schema": traces_mod.SCHEMA_NAME, "valid": not errors, "errors": errors}))
+        return int(bool(errors))
     if errors:
         for line in errors:
             print(line)
@@ -388,6 +407,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    try:
+        return _dispatch(args, parser)
+    except (OSError, UnicodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "check":
         return _cmd_check(args)
     if args.command == "init":
